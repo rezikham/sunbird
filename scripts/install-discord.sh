@@ -184,9 +184,13 @@ main() {
             exit 1
             ;;
       esac
+      # Both channels publish their own installer artifacts, so the
+      # download and (for a refresh) its CRC come from the same base.
+      base=$site
+      [ "$channel" = stable ] || base=$site/$channel
       tmp_script=$(mktemp) ||
          { echo "Couldn't download Sunbird's installer from $site" >&2; exit 1; }
-      if ! curl -fsSL -o "$tmp_script" "$site/plugins/sunbird-$os.sh"; then
+      if ! curl -fsSL -o "$tmp_script" "$base/plugins/sunbird-$os.sh"; then
          echo "Couldn't download Sunbird's installer from $site" >&2
          rm -f "$tmp_script"
          exit 1
@@ -195,8 +199,6 @@ main() {
          # A refresh fetched on the user's behalf gets the same check the
          # launcher applies to its own replacement: the version.json CRC
          # for this installer, over the exact bytes about to run.
-         base=$site
-         [ "$channel" = stable ] || base=$site/$channel
          want_crc=
          if version_json=$(curl -fsSL "$base/version.json" 2>/dev/null); then
             want_crc=$(printf '%s\n' "$version_json" |
@@ -298,11 +300,15 @@ $1"
       fi
    }
 
-   # The launcher's own update policy, from launcher.conf as the
-   # generated launchers read it.
+   # The launcher's own update policy, parsed as LauncherConfig reads
+   # launcher.conf: trimmed key and value, last valid assignment wins.
    auto_update_off() {
-      [ -n "${conf:-}" ] && [ -f "$conf/sunbird/launcher.conf" ] &&
-         grep -qx 'auto_update=false' "$conf/sunbird/launcher.conf"
+      [ -n "${conf:-}" ] && [ -f "$conf/sunbird/launcher.conf" ] || return 1
+      value=$(sed -n \
+         -e 's/^[[:space:]]*auto_update[[:space:]]*=[[:space:]]*false[[:space:]]*$/false/p' \
+         -e 's/^[[:space:]]*auto_update[[:space:]]*=[[:space:]]*true[[:space:]]*$/true/p' \
+         "$conf/sunbird/launcher.conf" 2>/dev/null | tail -n 1)
+      [ "$value" = false ]
    }
 
    # A launcher keeps the Discord path it was installed with. When this run
