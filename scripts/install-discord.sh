@@ -168,6 +168,51 @@ main() {
       printf '%s\n' "$script" | SUNBIRD_CHANNEL=$channel sh -s -- "$@"
    }
 
+   # The discord='...' line the Sunbird installers write into the launcher.
+   launcher_discord() {
+      sed -n "s/^discord='//p" "$1" | tail -n 1 | sed "s/'$//"
+   }
+
+   # A launcher keeps the Discord path it was installed with. When this run
+   # replaces that app under a new name (an app bundle on macOS, the
+   # executable on Linux) and the Sunbird step is skipped, the launcher
+   # would start a path that no longer exists. Refresh only its target, and
+   # only for a launcher already set up for this folder: --launcher-only
+   # rewrites the launcher and keeps the loader. On macOS that mode
+   # downloads a loader when none is present, so require the existing one.
+   refresh_launcher() {
+      target=$1
+      case $os in
+         linux)
+            launcher=${XDG_DATA_HOME:-$HOME/.local/share}/sunbird/sunbird
+            [ -f "$launcher" ] || return 0
+            grep -qF "discord='$dir/" "$launcher" 2>/dev/null || return 0
+            ;;
+         macos)
+            [ -f "$HOME/Library/Application Support/Sunbird/libphoenix.dylib" ] || return 0
+            launcher=
+            for candidate in /Applications/Sunbird.app "$HOME/Applications/Sunbird.app"; do
+               if [ -f "$candidate/Contents/MacOS/sunbird" ] &&
+                  grep -qF "discord='$dir/" "$candidate/Contents/MacOS/sunbird" 2>/dev/null; then
+                  launcher=$candidate/Contents/MacOS/sunbird
+                  break
+               fi
+            done
+            [ -n "$launcher" ] || return 0
+            ;;
+         *) return 0 ;;
+      esac
+      if [ "$(launcher_discord "$launcher")" = "$target" ]; then
+         return 0
+      fi
+      echo "Refreshing Sunbird's launcher for $target..."
+      if (sunbird_sh --launcher-only "$target"); then
+         :
+      else
+         echo "Couldn't refresh Sunbird's launcher for $target. Run the installer again to point Sunbird at it." >&2
+      fi
+   }
+
    replace_with_backup() {
       src=$1
       dest=$2
@@ -269,6 +314,23 @@ main() {
       version=$(sed -n '1p' "$list" | cut -d'|' -f2)
       if [ "$version" = "$installed" ]; then
          echo "Discord $installed is up to date."
+         # An earlier update may have replaced the app under a new name
+         # without refreshing a launcher that was left pointing at it.
+         case $os in
+            linux)
+               for candidate in bin/discord-phoenix bin/DiscordDevelopment; do
+                  if [ -x "$dir/$candidate" ]; then
+                     refresh_launcher "$dir/$candidate"
+                     break
+                  fi
+               done
+               ;;
+            macos)
+               if [ -n "$installed_app" ]; then
+                  refresh_launcher "$dir/$installed_app"
+               fi
+               ;;
+         esac
          exit 0
       fi
    fi
@@ -401,17 +463,24 @@ EOF
       dir=$(cd "$dir" && pwd)
       echo "Discord $version is in $dir"
    fi
-   [ -n "$sunbird" ] || exit 0
-
    case $os in
       linux) app=$dir/$app ;;
       macos) ;;
       windows)
-         echo "On Windows, install Sunbird with its launcher from $site instead."
+         if [ -n "$sunbird" ]; then
+            echo "On Windows, install Sunbird with its launcher from $site instead."
+         fi
          exit 0
          ;;
    esac
    [ -n "$app" ] || { echo "Couldn't find Discord's executable in $dir" >&2; exit 1; }
+   if [ -z "$sunbird" ]; then
+      # --update, --no-sunbird, or a declined prompt leaves Sunbird's
+      # loader alone, but a launcher for this folder must not keep
+      # pointing at the app this run replaced.
+      refresh_launcher "$app"
+      exit 0
+   fi
    echo "Installing Sunbird..."
    sunbird_sh "$app"
 }
