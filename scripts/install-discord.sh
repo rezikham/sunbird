@@ -5,12 +5,13 @@
 # each of Discord's channels. Running it again replaces the build it installed.
 #
 #   curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh
-#   curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh -s -- [--no-sunbird] [dir]
+#   curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh -s -- [--update] [--no-sunbird] [dir]
 #   curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh -s -- --uninstall [dir]
 #   curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh -s -- --channel prerelease
 #
-# --uninstall removes the folder and Sunbird, and keeps Discord's data and
-# login.
+# --update skips the menu and installs the recommended build when it differs
+# from the installed one, leaving Sunbird as it is. --uninstall removes the
+# folder and Sunbird, and keeps Discord's data and login.
 #
 # --channel stable|prerelease (or SUNBIRD_CHANNEL) recommends the build that
 # Sunbird channel is tested with and installs Sunbird on it. Without one, an
@@ -23,21 +24,32 @@ set -eu
 main() {
    site=${SUNBIRD_SITE:-https://assets.sunbird.tools}
    sunbird=1
+   update=
    uninstall=
    channel=${SUNBIRD_CHANNEL:-}
    while :; do
       case ${1:-} in
          --no-sunbird) sunbird= ;;
+         --update) update=1 sunbird= ;;
          --uninstall) uninstall=1 ;;
          --channel=*) channel=${1#--channel=} ;;
          --channel)
             channel=${2:-}
             [ $# -ge 2 ] && shift
             ;;
+         --*)
+            echo "Unknown option '$1'. Usage: sh -s -- [--update] [--no-sunbird] [--channel stable|prerelease] [dir]" >&2
+            echo "Or to remove everything: sh -s -- --uninstall [dir]" >&2
+            exit 1
+            ;;
          *) break ;;
       esac
       shift
    done
+   if [ -n "$update" ] && [ -n "$uninstall" ]; then
+      echo "--update and --uninstall can't be used together." >&2
+      exit 1
+   fi
    case $channel in
       '' | stable | prerelease) ;;
       *)
@@ -250,6 +262,16 @@ main() {
       awk -F'|' -v OFS='|' -v v="$installed" '$2 == v { $1 = $1 " [installed]" } 1' "$list" >"$list.new" && mv "$list.new" "$list"
       echo "Discord $installed is installed in $dir${installed_app:+/$installed_app}"
    fi
+   if [ -n "$update" ]; then
+      # --update means the supported build only, never whatever leads the
+      # list when the pin couldn't be fetched.
+      [ -n "$pinned" ] || { echo "Couldn't fetch the build Sunbird supports from $builds" >&2; exit 1; }
+      version=$(sed -n '1p' "$list" | cut -d'|' -f2)
+      if [ "$version" = "$installed" ]; then
+         echo "Discord $installed is up to date."
+         exit 0
+      fi
+   fi
 
    pick=1
    count=$(wc -l <"$list" | tr -d ' ')
@@ -257,8 +279,8 @@ main() {
    cursor=1
    box=$((count + 1))
    # stdin is this script under `curl | sh`, so keys come from the terminal. With
-   # none, the recommended build is taken.
-   if true 2>/dev/null 3<>/dev/tty; then
+   # none, or with --update, the recommended build is taken.
+   if [ -z "$update" ] && true 2>/dev/null 3<>/dev/tty; then
       exec 3<>/dev/tty
       echo "Discord Phoenix builds for $os-$arch (arrows to move, Space to select, Enter to install, Esc to cancel):"
       tty_mode=$(stty -g <&3)
@@ -316,7 +338,7 @@ main() {
 $build
 EOF
 
-   parent=$(dirname "$dir")
+   parent=$(dirname -- "$dir")
    [ "$os" != macos ] || parent=$dir
    mkdir -p "$parent"
    # A fresh name, so no file of the user's is overwritten or deleted.
