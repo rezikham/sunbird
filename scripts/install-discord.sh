@@ -198,6 +198,31 @@ main() {
       esac
    }
 
+   # The app basename a Sunbird launcher actually targets, when that app
+   # is one this install managed (the marker's current or pending app, or
+   # an app in the legacy folder). Used to keep the pending line aligned
+   # with the launcher after an independent Sunbird run retargeted it.
+   pending_from_launcher() {
+      dir_real=$(cd "$dir" 2>/dev/null && pwd -P || printf %s "$dir")
+      for candidate in /Applications/Sunbird.app "$HOME/Applications/Sunbird.app"; do
+         [ -f "$candidate/Contents/MacOS/sunbird" ] || continue
+         stored=$(launcher_discord "$candidate/Contents/MacOS/sunbird")
+         base=$(basename -- "$stored")
+         case $stored in
+            "$dir/"* | "$dir_real/"*)
+               case $base in
+                  "$installed_app" | "$pending_app") printf %s "$base"; return 0 ;;
+               esac
+               ;;
+         esac
+         if [ -n "$legacy" ]; then
+            case $stored in
+               "$legacy/"*) printf %s "$base"; return 0 ;;
+            esac
+         fi
+      done
+   }
+
    # A launcher keeps the Discord path it was installed with. When this run
    # replaces that app under a new name (an app bundle on macOS, the
    # executable on Linux) and the Sunbird step is skipped, the launcher
@@ -223,12 +248,13 @@ main() {
             esac
             ;;
          macos)
-            [ -f "$HOME/Library/Application Support/Sunbird/libphoenix.dylib" ] || return 0
+            [ -f "$HOME/Library/Application Support/Sunbird/libphoenix.dylib" ] || return 1
             # $dir holds every app in ~/Applications, so a launcher for a
             # different Discord there is not this install's: match the app
             # the marker names (before a rename), the target (after it),
             # or an app in the legacy folder this script made.
             launcher=
+            seen_launcher=
             dir_real=$(cd "$dir" 2>/dev/null && pwd -P || printf %s "$dir")
             legacy_real=
             if [ -n "$legacy" ]; then
@@ -236,6 +262,7 @@ main() {
             fi
             for candidate in /Applications/Sunbird.app "$HOME/Applications/Sunbird.app"; do
                [ -f "$candidate/Contents/MacOS/sunbird" ] || continue
+               seen_launcher=1
                stored=$(launcher_discord "$candidate/Contents/MacOS/sunbird")
                eligible=
                if [ "$stored" = "$target" ] ||
@@ -261,7 +288,16 @@ main() {
                   break
                fi
             done
-            [ -n "$launcher" ] || return 0
+            # A launcher that is not this install's must not clear a
+            # pending identity either: it may target an app this install
+            # removed under a name the marker no longer lists, and only
+            # preserving the line keeps a later alignment possible.
+            if [ -z "$launcher" ]; then
+               if [ -n "$seen_launcher" ]; then
+                  return 1
+               fi
+               return 0
+            fi
             ;;
          *) return 0 ;;
       esac
@@ -533,10 +569,16 @@ EOF
       # Keep the replaced app's name on a third line until the launcher
       # step below succeeds in pointing Sunbird at the new app: a failed
       # refresh must still be recognisable as this install's launcher on
-      # the next run. An older pending name wins, as the launcher still
-      # points at the oldest app it was set up with.
-      if [ -z "$pending_app" ] && [ -n "$installed_app" ] && [ "$installed_app" != "$name" ]; then
-         pending_app=$installed_app
+      # the next run. Align the name with the app a launcher actually
+      # targets when it is one this install managed, as an independent
+      # Sunbird run may have retargeted it since the name was recorded.
+      if [ -n "$pending_app" ] || { [ -n "$installed_app" ] && [ "$installed_app" != "$name" ]; }; then
+         aligned=$(pending_from_launcher)
+         if [ -n "$aligned" ]; then
+            pending_app=$aligned
+         elif [ -z "$pending_app" ] && [ -n "$installed_app" ] && [ "$installed_app" != "$name" ]; then
+            pending_app=$installed_app
+         fi
       fi
       if [ -n "$pending_app" ]; then
          printf '%s\n%s\n%s\n' "$version" "$name" "$pending_app" >"$dir/$stamp"
