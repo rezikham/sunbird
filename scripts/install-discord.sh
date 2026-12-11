@@ -99,15 +99,20 @@ main() {
          ;;
    esac
    dir=${1:-$dir}
+   # Resolve an existing folder through any symlink, so replacement
+   # updates the tree a launcher targets instead of replacing the link.
+   if [ -d "$dir" ]; then
+      dir=$(cd "$dir" 2>/dev/null && pwd -P || printf %s "$dir")
+   fi
 
    # The channel an existing Sunbird install updates from (`launcher.conf`, as
    # sunbird-linux.sh and sunbird-macos.sh read it).
+   case $os in
+      linux) conf=${LIBDISCORD_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/discord-phoenix} ;;
+      macos) conf=${LIBDISCORD_DATA_DIR:-$HOME/Library/Application Support/libdiscord} ;;
+      windows) conf=$(cygpath -u "$LOCALAPPDATA")/DiscordPhoenix ;;
+   esac
    if [ -z "$channel" ]; then
-      case $os in
-         linux) conf=${LIBDISCORD_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/discord-phoenix} ;;
-         macos) conf=${LIBDISCORD_DATA_DIR:-$HOME/Library/Application Support/libdiscord} ;;
-         windows) conf=$(cygpath -u "$LOCALAPPDATA")/DiscordPhoenix ;;
-      esac
       channel=$(sed -n 's/^ *channel *= *//p' "$conf/sunbird/launcher.conf" 2>/dev/null | tail -n 1 | tr -d ' \r')
    fi
    [ "$channel" = prerelease ] || channel=stable
@@ -119,13 +124,13 @@ main() {
    # with the version.
    stamp=.install-discord
    installed_app=
-   pending_app=
+   pending_apps=
    dir_phys=
    legacy=
    if [ "$os" = macos ]; then
       # The marker sits beside the app it names, on its second line, the only
-      # app this replaces or removes. A third line, while a refresh is
-      # pending, names the app a launcher may still point at.
+      # app this replaces or removes. Lines after it, while a refresh is
+      # pending, name the apps launchers may still point at, one per line.
       installed=$(sed -n 1p "$dir/$stamp" 2>/dev/null || true)
       installed_app=$(sed -n 2p "$dir/$stamp" 2>/dev/null || true)
       case $installed_app in
@@ -133,12 +138,8 @@ main() {
          *.app) ;;
          *) installed_app= ;;
       esac
-      pending_app=$(sed -n 3p "$dir/$stamp" 2>/dev/null || true)
-      case $pending_app in
-         */* | .*) pending_app= ;;
-         *.app) ;;
-         *) pending_app= ;;
-      esac
+      pending_apps=$(sed -n '3,$p' "$dir/$stamp" 2>/dev/null |
+         awk '/\.app$/ && !/\// && !/^\./')
       # Earlier versions installed into a folder of its own, removed once the
       # app is in place.
       [ ! -s "$dir/Discord Phoenix/$stamp" ] || legacy="$dir/Discord Phoenix"
@@ -183,9 +184,35 @@ main() {
             exit 1
             ;;
       esac
-      script=$(curl -fsSL "$site/plugins/sunbird-$os.sh") ||
+      tmp_script=$(mktemp) ||
          { echo "Couldn't download Sunbird's installer from $site" >&2; exit 1; }
-      printf '%s\n' "$script" | SUNBIRD_CHANNEL=$channel SUNBIRD_APP=${SUNBIRD_APP:-} sh -s -- "$@"
+      if ! curl -fsSL -o "$tmp_script" "$site/plugins/sunbird-$os.sh"; then
+         echo "Couldn't download Sunbird's installer from $site" >&2
+         rm -f "$tmp_script"
+         exit 1
+      fi
+      if [ "${1:-}" = --launcher-only ]; then
+         # A refresh fetched on the user's behalf gets the same check the
+         # launcher applies to its own replacement: the version.json CRC
+         # for this installer, over the exact bytes about to run.
+         base=$site
+         [ "$channel" = stable ] || base=$site/$channel
+         want_crc=
+         if version_json=$(curl -fsSL "$base/version.json" 2>/dev/null); then
+            want_crc=$(printf '%s\n' "$version_json" |
+               sed -n "s/.*\"sunbird-$os.sh\": *\([0-9]*\).*/\1/p" | head -n 1)
+         fi
+         have_crc=$(gzip -c <"$tmp_script" | tail -c8 | od -An -N4 -tu4 | tr -d ' \n' 2>/dev/null)
+         if [ -z "$want_crc" ] || [ "$have_crc" != "$want_crc" ]; then
+            echo "Couldn't verify Sunbird's installer from $base/version.json; not refreshing the launcher." >&2
+            rm -f "$tmp_script"
+            exit 1
+         fi
+      fi
+      status=0
+      SUNBIRD_CHANNEL=$channel SUNBIRD_APP=${SUNBIRD_APP:-} sh -s -- "$@" <"$tmp_script" || status=$?
+      rm -f "$tmp_script"
+      return $status
    }
 
    # The discord='...' line the Sunbird installers write into the launcher,
@@ -210,29 +237,72 @@ main() {
       esac
    }
 
-   # The app basename a Sunbird launcher actually targets, when that app
-   # is one this install managed (the marker's current or pending app, or
-   # an app in the legacy folder). Used to keep the pending line aligned
-   # with the launcher after an independent Sunbird run retargeted it.
-   pending_from_launcher() {
+   # The marker's pending app names, one per line in pending_apps. Each
+   # launcher still outstanding keeps its own entry until it is repaired.
+   pending_contains() {
+      [ -n "$pending_apps" ] || return 1
+      printf '%s\n' "$pending_apps" | grep -qxF -- "$1"
+   }
+
+   pending_add() {
+      case $1 in
+         '' | */* | .*) return 0 ;;
+         *.app) ;;
+         *) return 0 ;;
+      esac
+      pending_contains "$1" && return 0
+      if [ -n "$pending_apps" ]; then
+         pending_apps="$pending_apps
+$1"
+      else
+         pending_apps=$1
+      fi
+   }
+
+   # Rebuild the pending list aligned with the apps launchers actually
+   # target, when those apps are ones this install managed (the marker's
+   # current or pending apps, or apps in the legacy folder), retaining
+   # every prior pending name. An independent Sunbird run may have
+   # retargeted one launcher while another still needs the older name.
+   align_pending() {
+      old_pending=$pending_apps
+      pending_apps=
       dir_real=$(cd "$dir" 2>/dev/null && pwd -P || printf %s "$dir")
       for candidate in /Applications/Sunbird.app "$HOME/Applications/Sunbird.app"; do
          [ -f "$candidate/Contents/MacOS/sunbird" ] || continue
          stored=$(launcher_discord "$candidate/Contents/MacOS/sunbird")
          base=$(basename -- "$stored")
+         managed=
          case $stored in
             "$dir/$base" | "$dir_real/$base")
-               case $base in
-                  "$installed_app" | "$pending_app") printf %s "$base"; return 0 ;;
-               esac
+               if [ "$base" = "$installed_app" ] ||
+                  { [ -n "$old_pending" ] && printf '%s\n' "$old_pending" | grep -qxF -- "$base"; }; then
+                  managed=1
+               fi
                ;;
          esac
          if [ -n "$legacy" ]; then
             case $stored in
-               "$legacy/"*) printf %s "$base"; return 0 ;;
+               "$legacy/"*) managed=1 ;;
             esac
          fi
+         [ -n "$managed" ] && pending_add "$base"
       done
+      if [ -n "$old_pending" ]; then
+         tmp_pending=$(mktemp) || return 0
+         printf '%s\n' "$old_pending" >"$tmp_pending"
+         while IFS= read -r pending_name || [ -n "$pending_name" ]; do
+            pending_add "$pending_name"
+         done <"$tmp_pending"
+         rm -f "$tmp_pending"
+      fi
+   }
+
+   # The launcher's own update policy, from launcher.conf as the
+   # generated launchers read it.
+   auto_update_off() {
+      [ -n "${conf:-}" ] && [ -f "$conf/sunbird/launcher.conf" ] &&
+         grep -qx 'auto_update=false' "$conf/sunbird/launcher.conf"
    }
 
    # A launcher keeps the Discord path it was installed with. When this run
@@ -272,6 +342,7 @@ main() {
             seen_launcher=
             eligible_found=
             failed=
+            policy_note=
             dir_real=$(cd "$dir" 2>/dev/null && pwd -P || printf %s "$dir")
             legacy_real=
             if [ -n "$legacy" ]; then
@@ -290,9 +361,15 @@ main() {
                   { [ "$stored" = "$dir/$installed_app" ] || [ "$stored" = "$dir_real/$installed_app" ]; }; then
                   eligible=1
                fi
-               if [ -n "$pending_app" ] &&
-                  { [ "$stored" = "$dir/$pending_app" ] || [ "$stored" = "$dir_real/$pending_app" ]; }; then
-                  eligible=1
+               if [ -n "$pending_apps" ]; then
+                  base=$(basename -- "$stored")
+                  case $stored in
+                     "$dir/$base" | "$dir_real/$base")
+                        if pending_contains "$base"; then
+                           eligible=1
+                        fi
+                        ;;
+                  esac
                fi
                if [ -z "$eligible" ] && [ -n "$legacy" ]; then
                   case $stored in
@@ -304,6 +381,14 @@ main() {
                launcher=$candidate/Contents/MacOS/sunbird
                launcher_app=$candidate
                if [ "$(physical_path "$stored")" = "$(physical_path "$target")" ]; then
+                  continue
+               fi
+               if auto_update_off; then
+                  if [ -z "$policy_note" ]; then
+                     echo "Sunbird's launcher is left as it is (auto_update is off in launcher.conf)."
+                     policy_note=1
+                  fi
+                  failed=1
                   continue
                fi
                echo "Refreshing Sunbird's launcher for $target..."
@@ -332,6 +417,10 @@ main() {
       if [ "$(physical_path "$stored")" = "$(physical_path "$target")" ]; then
          return 0
       fi
+      if auto_update_off; then
+         echo "Sunbird's launcher is left as it is (auto_update is off in launcher.conf)."
+         return 1
+      fi
       echo "Refreshing Sunbird's launcher for $target..."
       if (SUNBIRD_APP=$launcher_app sunbird_sh --launcher-only "$target"); then
          return 0
@@ -345,12 +434,12 @@ main() {
    # in pointing Sunbird at the current app, by refresh or full install.
    clear_pending_app() {
       [ "$os" = macos ] || return 0
-      [ -n "$pending_app" ] || return 0
+      [ -n "$pending_apps" ] || return 0
       current=$(sed -n 1p "$dir/$stamp" 2>/dev/null || true)
       named=$(sed -n 2p "$dir/$stamp" 2>/dev/null || true)
       [ -n "$current" ] && [ -n "$named" ] || return 0
       printf '%s\n%s\n' "$current" "$named" >"$dir/$stamp"
-      pending_app=
+      pending_apps=
    }
 
    replace_with_backup() {
@@ -462,7 +551,6 @@ main() {
       version=$(sed -n '1p' "$list" | cut -d'|' -f2)
       if [ "$version" = "$installed" ]; then
          echo "Discord $installed is up to date."
-         clear_staged
          # An earlier update may have replaced the app under a new name
          # without refreshing a launcher that was left pointing at it.
          case $os in
@@ -594,22 +682,21 @@ EOF
       elif [ -n "$legacy" ]; then
          echo "$legacy stays: Sunbird may still start the app in it. Remove it once nothing does."
       fi
-      # Keep the replaced app's name on a third line until the launcher
-      # step below succeeds in pointing Sunbird at the new app: a failed
-      # refresh must still be recognisable as this install's launcher on
-      # the next run. Align the name with the app a launcher actually
-      # targets when it is one this install managed, as an independent
-      # Sunbird run may have retargeted it since the name was recorded.
-      if [ -n "$pending_app" ] || { [ -n "$installed_app" ] && [ "$installed_app" != "$name" ]; }; then
-         aligned=$(pending_from_launcher)
-         if [ -n "$aligned" ]; then
-            pending_app=$aligned
-         elif [ -z "$pending_app" ] && [ -n "$installed_app" ] && [ "$installed_app" != "$name" ]; then
-            pending_app=$installed_app
+      # Keep each replaced app's name on its own following line until the
+      # launcher step below succeeds in pointing Sunbird at the new app:
+      # a failed refresh must still be recognisable as this install's
+      # launcher on the next run, per launcher. Align the names with the
+      # apps launchers actually target when those apps are direct
+      # children this install managed, as an independent Sunbird run may
+      # have retargeted one launcher since the names were recorded.
+      if [ -n "$pending_apps" ] || { [ -n "$installed_app" ] && [ "$installed_app" != "$name" ]; }; then
+         align_pending
+         if [ -z "$pending_apps" ] && [ -n "$installed_app" ] && [ "$installed_app" != "$name" ]; then
+            pending_add "$installed_app"
          fi
       fi
-      if [ -n "$pending_app" ]; then
-         printf '%s\n%s\n%s\n' "$version" "$name" "$pending_app" >"$dir/$stamp"
+      if [ -n "$pending_apps" ]; then
+         { printf '%s\n%s\n' "$version" "$name"; printf '%s\n' "$pending_apps"; } >"$dir/$stamp"
       else
          printf '%s\n%s\n' "$version" "$name" >"$dir/$stamp"
       fi
