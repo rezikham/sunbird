@@ -120,6 +120,7 @@ main() {
    stamp=.install-discord
    installed_app=
    pending_app=
+   dir_phys=
    legacy=
    if [ "$os" = macos ]; then
       # The marker sits beside the app it names, on its second line, the only
@@ -154,7 +155,18 @@ main() {
    # removed only when it carries the marker: a staged build would otherwise
    # replace a fresh install on the next start.
    clear_staged() {
-      for leftover in "$dir.update" "$dir.old"; do
+      # Staged builds sit beside the physical install folder: a trailing
+      # slash or symlink alias in $dir would derive the wrong siblings.
+      staged_dir=$dir
+      if [ -d "$staged_dir" ]; then
+         staged_dir=$(cd "$staged_dir" 2>/dev/null && pwd -P || printf %s "$staged_dir")
+      elif [ -n "$dir_phys" ]; then
+         staged_dir=$dir_phys
+      fi
+      case $staged_dir in
+         */) staged_dir=${staged_dir%/} ;;
+      esac
+      for leftover in "$staged_dir.update" "$staged_dir.old"; do
          if [ -n "$(find "$leftover" -maxdepth 2 -name "$stamp" -print 2>/dev/null | head -n 1)" ]; then
             rm -rf "$leftover"
          fi
