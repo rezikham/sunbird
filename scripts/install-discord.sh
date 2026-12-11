@@ -209,7 +209,7 @@ main() {
          stored=$(launcher_discord "$candidate/Contents/MacOS/sunbird")
          base=$(basename -- "$stored")
          case $stored in
-            "$dir/"* | "$dir_real/"*)
+            "$dir/$base" | "$dir_real/$base")
                case $base in
                   "$installed_app" | "$pending_app") printf %s "$base"; return 0 ;;
                esac
