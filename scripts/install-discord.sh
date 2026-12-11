@@ -252,9 +252,14 @@ main() {
             # $dir holds every app in ~/Applications, so a launcher for a
             # different Discord there is not this install's: match the app
             # the marker names (before a rename), the target (after it),
-            # or an app in the legacy folder this script made.
+            # or an app in the legacy folder this script made. Every
+            # eligible launcher is checked, not only the first: with both
+            # bundles present, one may already target the current app
+            # while the other still targets a removed pending one.
             launcher=
             seen_launcher=
+            eligible_found=
+            failed=
             dir_real=$(cd "$dir" 2>/dev/null && pwd -P || printf %s "$dir")
             legacy_real=
             if [ -n "$legacy" ]; then
@@ -282,22 +287,32 @@ main() {
                      "$legacy/"* | "$legacy_real/"*) eligible=1 ;;
                   esac
                fi
-               if [ -n "$eligible" ]; then
-                  launcher=$candidate/Contents/MacOS/sunbird
-                  launcher_app=$candidate
-                  break
+               [ -n "$eligible" ] || continue
+               eligible_found=1
+               launcher=$candidate/Contents/MacOS/sunbird
+               launcher_app=$candidate
+               if [ "$(physical_path "$stored")" = "$(physical_path "$target")" ]; then
+                  continue
+               fi
+               echo "Refreshing Sunbird's launcher for $target..."
+               if (SUNBIRD_APP=$launcher_app sunbird_sh --launcher-only "$target"); then
+                  :
+               else
+                  failed=1
                fi
             done
+            if [ -n "$failed" ]; then
+               echo "Couldn't refresh Sunbird's launcher for $target. Run the installer again to point Sunbird at it." >&2
+               return 1
+            fi
             # A launcher that is not this install's must not clear a
             # pending identity either: it may target an app this install
             # removed under a name the marker no longer lists, and only
             # preserving the line keeps a later alignment possible.
-            if [ -z "$launcher" ]; then
-               if [ -n "$seen_launcher" ]; then
-                  return 1
-               fi
-               return 0
+            if [ -z "$eligible_found" ] && [ -n "$seen_launcher" ]; then
+               return 1
             fi
+            return 0
             ;;
          *) return 0 ;;
       esac
@@ -435,6 +450,7 @@ main() {
       version=$(sed -n '1p' "$list" | cut -d'|' -f2)
       if [ "$version" = "$installed" ]; then
          echo "Discord $installed is up to date."
+         clear_staged
          # An earlier update may have replaced the app under a new name
          # without refreshing a launcher that was left pointing at it.
          case $os in
