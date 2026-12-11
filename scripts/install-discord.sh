@@ -119,16 +119,24 @@ main() {
    # with the version.
    stamp=.install-discord
    installed_app=
+   pending_app=
    legacy=
    if [ "$os" = macos ]; then
       # The marker sits beside the app it names, on its second line, the only
-      # app this replaces or removes.
+      # app this replaces or removes. A third line, while a refresh is
+      # pending, names the app a launcher may still point at.
       installed=$(sed -n 1p "$dir/$stamp" 2>/dev/null || true)
       installed_app=$(sed -n 2p "$dir/$stamp" 2>/dev/null || true)
       case $installed_app in
          */* | .*) installed_app= ;;
          *.app) ;;
          *) installed_app= ;;
+      esac
+      pending_app=$(sed -n 3p "$dir/$stamp" 2>/dev/null || true)
+      case $pending_app in
+         */* | .*) pending_app= ;;
+         *.app) ;;
+         *) pending_app= ;;
       esac
       # Earlier versions installed into a folder of its own, removed once the
       # app is in place.
@@ -175,6 +183,21 @@ main() {
          sed -e "s/'$//" -e "s/'\\\\''/'/g"
    }
 
+   # Resolve a path's parent through any symlinks, keeping the last
+   # component: the file itself may be gone after a rename, its folder not.
+   # The installers store physical paths, this script may hold logical
+   # ones, and the two must compare equal for the same file.
+   physical_path() {
+      parent=$(dirname -- "$1")
+      if [ -d "$parent" ]; then
+         parent=$(cd "$parent" 2>/dev/null && pwd -P || printf %s "$parent")
+      fi
+      case $parent in
+         /) printf '/%s' "$(basename -- "$1")" ;;
+         *) printf '%s/%s' "$parent" "$(basename -- "$1")" ;;
+      esac
+   }
+
    # A launcher keeps the Discord path it was installed with. When this run
    # replaces that app under a new name (an app bundle on macOS, the
    # executable on Linux) and the Sunbird step is skipped, the launcher
@@ -183,7 +206,9 @@ main() {
    # rewrites the launcher and keeps the loader, and the bundle it rewrites
    # is named through SUNBIRD_APP when both install locations exist. On
    # macOS that mode downloads a loader when none is present, so require
-   # the existing one.
+   # the existing one. A failed refresh leaves the replaced app's name on
+   # the marker (see clear_pending_app), so the next run still recognises
+   # this launcher as this install's and can finish the repair.
    refresh_launcher() {
       target=$1
       launcher_app=
@@ -191,8 +216,9 @@ main() {
          linux)
             launcher=${XDG_DATA_HOME:-$HOME/.local/share}/sunbird/sunbird
             [ -f "$launcher" ] || return 0
-            case $(launcher_discord "$launcher") in
-               "$dir/"*) ;;
+            dir_real=$(cd "$dir" 2>/dev/null && pwd -P || printf %s "$dir")
+            case $(physical_path "$(launcher_discord "$launcher")") in
+               "$dir/"* | "$dir_real/"*) ;;
                *) return 0 ;;
             esac
             ;;
@@ -212,12 +238,19 @@ main() {
                [ -f "$candidate/Contents/MacOS/sunbird" ] || continue
                stored=$(launcher_discord "$candidate/Contents/MacOS/sunbird")
                eligible=
-               if [ "$stored" = "$target" ]; then
+               if [ "$stored" = "$target" ] ||
+                  [ "$(physical_path "$stored")" = "$(physical_path "$target")" ]; then
                   eligible=1
-               elif [ -n "$installed_app" ] &&
+               fi
+               if [ -n "$installed_app" ] &&
                   { [ "$stored" = "$dir/$installed_app" ] || [ "$stored" = "$dir_real/$installed_app" ]; }; then
                   eligible=1
-               elif [ -n "$legacy" ]; then
+               fi
+               if [ -n "$pending_app" ] &&
+                  { [ "$stored" = "$dir/$pending_app" ] || [ "$stored" = "$dir_real/$pending_app" ]; }; then
+                  eligible=1
+               fi
+               if [ -z "$eligible" ] && [ -n "$legacy" ]; then
                   case $stored in
                      "$legacy/"* | "$legacy_real/"*) eligible=1 ;;
                   esac
@@ -232,15 +265,29 @@ main() {
             ;;
          *) return 0 ;;
       esac
-      if [ "$(launcher_discord "$launcher")" = "$target" ]; then
+      stored=$(launcher_discord "$launcher")
+      if [ "$(physical_path "$stored")" = "$(physical_path "$target")" ]; then
          return 0
       fi
       echo "Refreshing Sunbird's launcher for $target..."
       if (SUNBIRD_APP=$launcher_app sunbird_sh --launcher-only "$target"); then
-         :
+         return 0
       else
          echo "Couldn't refresh Sunbird's launcher for $target. Run the installer again to point Sunbird at it." >&2
+         return 1
       fi
+   }
+
+   # Drop the marker's pending app line once a launcher step has succeeded
+   # in pointing Sunbird at the current app, by refresh or full install.
+   clear_pending_app() {
+      [ "$os" = macos ] || return 0
+      [ -n "$pending_app" ] || return 0
+      current=$(sed -n 1p "$dir/$stamp" 2>/dev/null || true)
+      named=$(sed -n 2p "$dir/$stamp" 2>/dev/null || true)
+      [ -n "$current" ] && [ -n "$named" ] || return 0
+      printf '%s\n%s\n' "$current" "$named" >"$dir/$stamp"
+      pending_app=
    }
 
    replace_with_backup() {
@@ -261,6 +308,8 @@ main() {
    }
 
    if [ -n "$uninstall" ]; then
+      # Resolved before the folder goes, for the ownership check below.
+      dir_phys=$(cd "$dir" 2>/dev/null && pwd -P || printf %s "$dir")
       if [ -n "$installed" ]; then
          if [ "$os" = macos ]; then
             [ -z "$installed_app" ] || rm -rf "${dir:?}/$installed_app"
@@ -279,8 +328,8 @@ main() {
       launcher=${XDG_DATA_HOME:-$HOME/.local/share}/sunbird/sunbird
       matches=
       if [ "$os" = linux ] && [ -f "$launcher" ]; then
-         case $(launcher_discord "$launcher") in
-            "$dir/"*) matches=1 ;;
+         case $(physical_path "$(launcher_discord "$launcher")") in
+            "$dir/"* | "$dir_phys/"*) matches=1 ;;
          esac
       fi
       if [ -n "$matches" ]; then
@@ -356,14 +405,14 @@ main() {
             linux)
                for candidate in bin/discord-phoenix bin/DiscordDevelopment; do
                   if [ -x "$dir/$candidate" ]; then
-                     refresh_launcher "$dir/$candidate"
+                     refresh_launcher "$dir/$candidate" || true
                      break
                   fi
                done
                ;;
             macos)
-               if [ -n "$installed_app" ]; then
-                  refresh_launcher "$dir/$installed_app"
+               if [ -n "$installed_app" ] && refresh_launcher "$dir/$installed_app"; then
+                  clear_pending_app
                fi
                ;;
          esac
@@ -481,7 +530,19 @@ EOF
       elif [ -n "$legacy" ]; then
          echo "$legacy stays: Sunbird may still start the app in it. Remove it once nothing does."
       fi
-      printf '%s\n%s\n' "$version" "$name" >"$dir/$stamp"
+      # Keep the replaced app's name on a third line until the launcher
+      # step below succeeds in pointing Sunbird at the new app: a failed
+      # refresh must still be recognisable as this install's launcher on
+      # the next run. An older pending name wins, as the launcher still
+      # points at the oldest app it was set up with.
+      if [ -z "$pending_app" ] && [ -n "$installed_app" ] && [ "$installed_app" != "$name" ]; then
+         pending_app=$installed_app
+      fi
+      if [ -n "$pending_app" ]; then
+         printf '%s\n%s\n%s\n' "$version" "$name" "$pending_app" >"$dir/$stamp"
+      else
+         printf '%s\n%s\n' "$version" "$name" >"$dir/$stamp"
+      fi
       app=$(cd "$app" && pwd -P)
       echo "Discord $version is at $app"
    else
@@ -514,11 +575,14 @@ EOF
       # --update, --no-sunbird, or a declined prompt leaves Sunbird's
       # loader alone, but a launcher for this folder must not keep
       # pointing at the app this run replaced.
-      refresh_launcher "$app"
+      if refresh_launcher "$app"; then
+         clear_pending_app
+      fi
       exit 0
    fi
    echo "Installing Sunbird..."
    sunbird_sh "$app"
+   clear_pending_app
 }
 
 main "$@"
