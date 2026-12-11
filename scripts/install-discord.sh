@@ -168,9 +168,11 @@ main() {
       printf '%s\n' "$script" | SUNBIRD_CHANNEL=$channel SUNBIRD_APP=${SUNBIRD_APP:-} sh -s -- "$@"
    }
 
-   # The discord='...' line the Sunbird installers write into the launcher.
+   # The discord='...' line the Sunbird installers write into the launcher,
+   # with single quotes decoded back to the path they were written from.
    launcher_discord() {
-      sed -n "s/^discord='//p" "$1" | tail -n 1 | sed "s/'$//"
+      sed -n "s/^discord='//p" "$1" | tail -n 1 |
+         sed -e "s/'$//" -e "s/'\\\\''/'/g"
    }
 
    # A launcher keeps the Discord path it was installed with. When this run
@@ -189,7 +191,10 @@ main() {
          linux)
             launcher=${XDG_DATA_HOME:-$HOME/.local/share}/sunbird/sunbird
             [ -f "$launcher" ] || return 0
-            grep -qF "discord='$dir/" "$launcher" 2>/dev/null || return 0
+            case $(launcher_discord "$launcher") in
+               "$dir/"*) ;;
+               *) return 0 ;;
+            esac
             ;;
          macos)
             [ -f "$HOME/Library/Application Support/Sunbird/libphoenix.dylib" ] || return 0
@@ -272,7 +277,13 @@ main() {
       # Sunbird goes too only when its launcher starts this Discord: one set up for
       # another Discord (an AppImage, say) stays.
       launcher=${XDG_DATA_HOME:-$HOME/.local/share}/sunbird/sunbird
-      if [ "$os" = linux ] && grep -qF "discord='$dir/" "$launcher" 2>/dev/null; then
+      matches=
+      if [ "$os" = linux ] && [ -f "$launcher" ]; then
+         case $(launcher_discord "$launcher") in
+            "$dir/"*) matches=1 ;;
+         esac
+      fi
+      if [ -n "$matches" ]; then
          sunbird_sh --uninstall
       elif [ "$os" != windows ]; then
          echo "Sunbird was left as it is. To remove it too, run:"
