@@ -165,7 +165,7 @@ main() {
       esac
       script=$(curl -fsSL "$site/plugins/sunbird-$os.sh") ||
          { echo "Couldn't download Sunbird's installer from $site" >&2; exit 1; }
-      printf '%s\n' "$script" | SUNBIRD_CHANNEL=$channel sh -s -- "$@"
+      printf '%s\n' "$script" | SUNBIRD_CHANNEL=$channel SUNBIRD_APP=${SUNBIRD_APP:-} sh -s -- "$@"
    }
 
    # The discord='...' line the Sunbird installers write into the launcher.
@@ -177,11 +177,14 @@ main() {
    # replaces that app under a new name (an app bundle on macOS, the
    # executable on Linux) and the Sunbird step is skipped, the launcher
    # would start a path that no longer exists. Refresh only its target, and
-   # only for a launcher already set up for this folder: --launcher-only
-   # rewrites the launcher and keeps the loader. On macOS that mode
-   # downloads a loader when none is present, so require the existing one.
+   # only for a launcher already set up for this install: --launcher-only
+   # rewrites the launcher and keeps the loader, and the bundle it rewrites
+   # is named through SUNBIRD_APP when both install locations exist. On
+   # macOS that mode downloads a loader when none is present, so require
+   # the existing one.
    refresh_launcher() {
       target=$1
+      launcher_app=
       case $os in
          linux)
             launcher=${XDG_DATA_HOME:-$HOME/.local/share}/sunbird/sunbird
@@ -190,11 +193,33 @@ main() {
             ;;
          macos)
             [ -f "$HOME/Library/Application Support/Sunbird/libphoenix.dylib" ] || return 0
+            # $dir holds every app in ~/Applications, so a launcher for a
+            # different Discord there is not this install's: match the app
+            # the marker names (before a rename), the target (after it),
+            # or an app in the legacy folder this script made.
             launcher=
+            dir_real=$(cd "$dir" 2>/dev/null && pwd -P || printf %s "$dir")
+            legacy_real=
+            if [ -n "$legacy" ]; then
+               legacy_real=$(cd "$legacy" 2>/dev/null && pwd -P || printf %s "$legacy")
+            fi
             for candidate in /Applications/Sunbird.app "$HOME/Applications/Sunbird.app"; do
-               if [ -f "$candidate/Contents/MacOS/sunbird" ] &&
-                  grep -qF "discord='$dir/" "$candidate/Contents/MacOS/sunbird" 2>/dev/null; then
+               [ -f "$candidate/Contents/MacOS/sunbird" ] || continue
+               stored=$(launcher_discord "$candidate/Contents/MacOS/sunbird")
+               eligible=
+               if [ "$stored" = "$target" ]; then
+                  eligible=1
+               elif [ -n "$installed_app" ] &&
+                  { [ "$stored" = "$dir/$installed_app" ] || [ "$stored" = "$dir_real/$installed_app" ]; }; then
+                  eligible=1
+               elif [ -n "$legacy" ]; then
+                  case $stored in
+                     "$legacy/"* | "$legacy_real/"*) eligible=1 ;;
+                  esac
+               fi
+               if [ -n "$eligible" ]; then
                   launcher=$candidate/Contents/MacOS/sunbird
+                  launcher_app=$candidate
                   break
                fi
             done
@@ -206,7 +231,7 @@ main() {
          return 0
       fi
       echo "Refreshing Sunbird's launcher for $target..."
-      if (sunbird_sh --launcher-only "$target"); then
+      if (SUNBIRD_APP=$launcher_app sunbird_sh --launcher-only "$target"); then
          :
       else
          echo "Couldn't refresh Sunbird's launcher for $target. Run the installer again to point Sunbird at it." >&2
